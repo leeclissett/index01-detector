@@ -98,6 +98,12 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     private var edgeTimes: [Date] = []
     private var lastLatchToggle = Date.distantPast
     private var holdArmed = true
+    // Tap-to-toggle mode state
+    private var lastCount: UInt8?
+    private var lastTap = Date.distantPast
+    private var lastRecAdv = Date.distantPast
+    private var tapLastRecFlag = false
+    var tapMode: Bool { UserDefaults.standard.object(forKey: "tapToggle") as? Bool ?? true }
     var onStatus: ((String) -> Void)?
     var onHold: ((Bool) -> Void)?
     var onLatch: ((Bool) -> Void)?
@@ -171,6 +177,53 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
                    reason: latched ? "latched" : "adv from \(name)")
     }
 
+    // Tap-to-toggle: every ring tap sends ONE short trigger keypress (for apps whose
+    // hotkey toggles recording on keydown, e.g. Superwhisper "Toggle Recording").
+    // A tap is detected from whichever signal arrives first:
+    //   - RECORDING flag rising edge (press seen live), or
+    //   - collection count +1 (catches taps too short for a RECORDING adv to be seen).
+    // Count increments during/just after a seen RECORDING press are the same tap
+    // (or 4KB chunking on a longer press), so they're ignored for 2.0s after the last
+    // RECORDING adv. Any two taps closer than 1.0s are merged.
+    private func handleTap(adv: RingAdvertisement) {
+        let now = Date()
+        let rec = adv.flags & 0x20 != 0
+        var fire = false
+        var why = ""
+
+        if rec {
+            if !tapLastRecFlag && now.timeIntervalSince(lastTap) > 1.0 {
+                fire = true; why = "press edge"
+            }
+            lastRecAdv = now
+        }
+        tapLastRecFlag = rec
+
+        if let prev = lastCount {
+            let diff = adv.collectionCount &- prev   // UInt8 wraps at 256
+            if diff > 0 && diff < 32 {
+                if !fire && !rec
+                    && now.timeIntervalSince(lastRecAdv) > 2.0
+                    && now.timeIntervalSince(lastTap) > 1.0 {
+                    fire = true; why = "count +\(diff)"
+                }
+                lastCount = adv.collectionCount
+            } else if diff != 0 {
+                lastCount = adv.collectionCount   // reset/jump: rebaseline, no tap
+            }
+        } else {
+            lastCount = adv.collectionCount       // first adv after launch: baseline only
+        }
+
+        guard fire else { return }
+        lastTap = now
+        sendTrigger(down: true)
+        onHold?(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { sendTrigger(down: false) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.onHold?(false) }
+        print(">>> TAP → \(currentTrigger.title) press (\(why))")
+    }
+
     private func updateHold(recording: Bool, reason: String) {
         if recording { lastRecordingSeen = Date() }
         guard recording != held else { return }
@@ -221,7 +274,11 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
               "fingerprint=0x\(String(format: "%08X", adv.fingerprint)) " +
               "collections=\(adv.collectionCount) flags=[\(adv.flagNames)] raw=\(hex)")
         onStatus?("\(name)  \(RSSI) dBm  recordings: \(adv.collectionCount)")
-        handleAdv(recording: adv.flags & 0x20 != 0, name: name)
+        if tapMode {
+            handleTap(adv: adv)
+        } else {
+            handleAdv(recording: adv.flags & 0x20 != 0, name: name)
+        }
     }
 }
 
@@ -266,6 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let bluetoothItem = NSMenuItem(title: "Bluetooth", action: #selector(fixBluetooth), keyEquivalent: "")
     private let accessibilityItem = NSMenuItem(title: "Accessibility", action: #selector(fixAccessibility), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    private let tapModeItem = NSMenuItem(title: "Tap-to-Toggle Mode (tap = one keypress)", action: #selector(toggleTapMode), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -297,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.setSubmenu(triggerMenu, for: triggerRoot)
         menu.addItem(triggerRoot)
 
+        menu.addItem(tapModeItem)
         menu.addItem(loginItem)
         let releaseItem = NSMenuItem(title: "Release Trigger Key", action: #selector(forceRelease), keyEquivalent: "")
         menu.addItem(releaseItem)
@@ -305,7 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(helpItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem] { item.target = self }
+        for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem, tapModeItem] { item.target = self }
         statusItem.menu = menu
 
         scanner.onStatus = { [weak self] s in
@@ -381,6 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bluetoothItem.title = "Bluetooth: \(btAuth ? (scanner.bluetoothOK ? "✓" : "authorized, radio off") : "✗ — click to fix")"
         accessibilityItem.title = "Accessibility: \(axOK ? "✓" : "✗ — click to fix")"
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        tapModeItem.state = scanner.tapMode ? .on : .off
         if let sub = menu.item(withTitle: "Trigger Key")?.submenu {
             let current = currentTrigger.title
             for item in sub.items {
@@ -432,6 +492,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func pickTrigger(_ sender: NSMenuItem) {
         UserDefaults.standard.set(sender.title, forKey: "triggerKey")
         print("Trigger key set to \(sender.title)")
+    }
+
+    @objc private func toggleTapMode() {
+        let new = !scanner.tapMode
+        scanner.forceRelease()
+        UserDefaults.standard.set(new, forKey: "tapToggle")
+        print("Tap-to-Toggle mode \(new ? "ON" : "OFF")")
     }
 
     @objc private func toggleLogin() {
