@@ -103,6 +103,8 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     private var lastTap = Date.distantPast
     private var lastRecAdv = Date.distantPast
     private var tapLastRecFlag = false
+    private var pressStart: Date?
+    private let tapMaxDuration: TimeInterval = 1.5
     var tapMode: Bool { UserDefaults.standard.object(forKey: "tapToggle") as? Bool ?? true }
     var onStatus: ((String) -> Void)?
     var onHold: ((Bool) -> Void)?
@@ -180,7 +182,7 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     // Tap-to-toggle: every ring tap sends ONE short trigger keypress (for apps whose
     // hotkey toggles recording on keydown, e.g. Superwhisper "Toggle Recording").
     // A tap is detected from whichever signal arrives first:
-    //   - RECORDING flag rising edge (press seen live), or
+    //   - a RECORDING press that is released within tapMaxDuration, or
     //   - collection count +1 (catches taps too short for a RECORDING adv to be seen).
     // Count increments during/just after a seen RECORDING press are the same tap
     // (or 4KB chunking on a longer press), so they're ignored for 2.0s after the last
@@ -191,11 +193,21 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
         var fire = false
         var why = ""
 
+        // A seen press fires on RELEASE, and only if it was short. A longer press is a
+        // hold (the ring's own Hold & Talk gesture) and must not trigger the Mac.
         if rec {
-            if !tapLastRecFlag && now.timeIntervalSince(lastTap) > 1.0 {
-                fire = true; why = "press edge"
-            }
+            if !tapLastRecFlag { pressStart = now }
             lastRecAdv = now
+        } else if tapLastRecFlag, let start = pressStart {
+            let dur = now.timeIntervalSince(start)
+            if dur < tapMaxDuration {
+                if now.timeIntervalSince(lastTap) > 1.0 {
+                    fire = true; why = String(format: "press %.1fs", dur)
+                }
+            } else {
+                print(String(format: ">>> hold ignored (%.1fs)", dur))
+            }
+            pressStart = nil
         }
         tapLastRecFlag = rec
 
