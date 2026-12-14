@@ -101,10 +101,6 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     // Tap-to-toggle mode state
     private var lastCount: UInt8?
     private var lastTap = Date.distantPast
-    private var lastRecAdv = Date.distantPast
-    private var tapLastRecFlag = false
-    private var pressStart: Date?
-    private let tapMaxDuration: TimeInterval = 1.5
     var tapMode: Bool { UserDefaults.standard.object(forKey: "tapToggle") as? Bool ?? true }
     var onStatus: ((String) -> Void)?
     var onHold: ((Bool) -> Void)?
@@ -179,67 +175,35 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
                    reason: latched ? "latched" : "adv from \(name)")
     }
 
-    // Tap-to-toggle: every ring tap sends ONE short trigger keypress (for apps whose
+    // Tap-to-toggle: a ring tap sends ONE short trigger keypress (for apps whose
     // hotkey toggles recording on keydown, e.g. Superwhisper "Toggle Recording").
-    // A tap is detected from whichever signal arrives first:
-    //   - a RECORDING press that is released within tapMaxDuration, or
-    //   - collection count +1 (catches taps too short for a RECORDING adv to be seen).
-    // Count increments during/just after a seen RECORDING press are the same tap
-    // (or 4KB chunking on a longer press), so they're ignored for 2.0s after the last
-    // RECORDING adv. Any two taps closer than 1.0s are merged.
+    // The collection count is the only reliable signal: RECORDING adverts are often
+    // not seen at all, and their timing is too loose to measure press length.
+    // The count grows by one per ~4KB audio chunk, so a tap is exactly +1 and a
+    // hold (the ring's own Hold & Talk gesture) is +2 or more and is ignored.
+    // A press is judged once it has ended, i.e. on the first advert without RECORDING.
     private func handleTap(adv: RingAdvertisement) {
         let now = Date()
-        let rec = adv.flags & 0x20 != 0
-        var fire = false
-        var why = ""
-
-        // A seen press fires on RELEASE, and only if it was short. A longer press is a
-        // hold (the ring's own Hold & Talk gesture) and must not trigger the Mac.
-        if rec {
-            if !tapLastRecFlag { pressStart = now }
-            lastRecAdv = now
-        } else if tapLastRecFlag, let start = pressStart {
-            let dur = now.timeIntervalSince(start)
-            if dur < tapMaxDuration {
-                if now.timeIntervalSince(lastTap) > 1.0 {
-                    fire = true; why = String(format: "press %.1fs", dur)
-                }
-            } else {
-                print(String(format: ">>> hold ignored (%.1fs)", dur))
-            }
-            pressStart = nil
+        guard let base = lastCount else {
+            lastCount = adv.collectionCount       // first advert after launch: baseline only
+            return
         }
-        tapLastRecFlag = rec
-
-        if let prev = lastCount {
-            let diff = adv.collectionCount &- prev   // UInt8 wraps at 256
-            if diff > 0 && diff < 32 {
-                // The count grows by one per ~4KB audio chunk, so a tap is +1 and a
-                // hold is +2 or more. Only +1 counts as a tap.
-                if !fire && !rec && now.timeIntervalSince(lastRecAdv) > 2.0 {
-                    if diff == 1 {
-                        if now.timeIntervalSince(lastTap) > 1.0 {
-                            fire = true; why = "count +1"
-                        }
-                    } else {
-                        print(">>> hold ignored (count +\(diff))")
-                    }
-                }
-                lastCount = adv.collectionCount
-            } else if diff != 0 {
-                lastCount = adv.collectionCount   // reset/jump: rebaseline, no tap
-            }
-        } else {
-            lastCount = adv.collectionCount       // first adv after launch: baseline only
+        if adv.flags & 0x20 != 0 { return }       // press in progress
+        let diff = adv.collectionCount &- base    // UInt8 wraps at 256
+        guard diff != 0 else { return }
+        lastCount = adv.collectionCount
+        guard diff < 32 else { return }           // reset or jump: rebaseline, no tap
+        guard diff == 1 else {
+            print(">>> hold ignored (count +\(diff))")
+            return
         }
-
-        guard fire else { return }
+        guard now.timeIntervalSince(lastTap) > 1.0 else { return }
         lastTap = now
         sendTrigger(down: true)
         onHold?(true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { sendTrigger(down: false) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.onHold?(false) }
-        print(">>> TAP → \(currentTrigger.title) press (\(why))")
+        print(">>> TAP → \(currentTrigger.title) press (count +1)")
     }
 
     private func updateHold(recording: Bool, reason: String) {
