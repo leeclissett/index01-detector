@@ -214,10 +214,16 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
         if let prev = lastCount {
             let diff = adv.collectionCount &- prev   // UInt8 wraps at 256
             if diff > 0 && diff < 32 {
-                if !fire && !rec
-                    && now.timeIntervalSince(lastRecAdv) > 2.0
-                    && now.timeIntervalSince(lastTap) > 1.0 {
-                    fire = true; why = "count +\(diff)"
+                // The count grows by one per ~4KB audio chunk, so a tap is +1 and a
+                // hold is +2 or more. Only +1 counts as a tap.
+                if !fire && !rec && now.timeIntervalSince(lastRecAdv) > 2.0 {
+                    if diff == 1 {
+                        if now.timeIntervalSince(lastTap) > 1.0 {
+                            fire = true; why = "count +1"
+                        }
+                    } else {
+                        print(">>> hold ignored (count +\(diff))")
+                    }
                 }
                 lastCount = adv.collectionCount
             } else if diff != 0 {
