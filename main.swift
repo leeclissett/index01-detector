@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreAudio
 import CoreBluetooth
 import CoreGraphics
 import Foundation
@@ -94,6 +95,44 @@ func sendTrigger(down: Bool) {
     ev.post(tap: .cghidEventTap)
 }
 
+// Seconds since the last real keyboard, mouse or trackpad input on this Mac.
+func secondsSinceUserInput() -> TimeInterval {
+    let types: [CGEventType] = [.keyDown, .flagsChanged, .mouseMoved, .scrollWheel,
+                                .leftMouseDown, .rightMouseDown, .leftMouseDragged]
+    return types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0
+}
+
+// True while any audio device that has inputs is running, i.e. something is recording.
+func microphoneInUse() -> Bool {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var size = UInt32(0)
+    guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
+    var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &devices) == noErr else { return false }
+    for device in devices {
+        var streams = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain)
+        var streamSize = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &streamSize) == noErr,
+              streamSize > 0 else { continue }
+        var runAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var running = UInt32(0)
+        var runningSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(device, &runAddr, 0, nil, &runningSize, &running) == noErr,
+           running != 0 { return true }
+    }
+    return false
+}
+
 final class Scanner: NSObject, CBCentralManagerDelegate {
     private var central: CBCentralManager!
     private var held = false
@@ -107,6 +146,9 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
     private var lastCount: UInt8?
     private var lastTap = Date.distantPast
     var tapMode: Bool { UserDefaults.standard.object(forKey: "tapToggle") as? Bool ?? true }
+    // With several Macs in range of the ring, only the one being used should react.
+    var onlyWhenInUse: Bool { UserDefaults.standard.object(forKey: "onlyWhenInUse") as? Bool ?? true }
+    private let inUseWindow: TimeInterval = 180
     var onStatus: ((String) -> Void)?
     var onHold: ((Bool) -> Void)?
     var onLatch: ((Bool) -> Void)?
@@ -203,6 +245,15 @@ final class Scanner: NSObject, CBCentralManagerDelegate {
             return
         }
         guard now.timeIntervalSince(lastTap) > 1.0 else { return }
+        // "In use" = recent keyboard/mouse input, or something is recording (so the
+        // tap that stops a long dictation still gets through).
+        if onlyWhenInUse {
+            let idle = secondsSinceUserInput()
+            if idle > inUseWindow && !microphoneInUse() {
+                print(">>> tap ignored (no input on this Mac for \(Int(idle))s, mic not in use)")
+                return
+            }
+        }
         lastTap = now
         sendTrigger(down: true)
         onHold?(true)
@@ -312,6 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let accessibilityItem = NSMenuItem(title: "Accessibility", action: #selector(fixAccessibility), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private let tapModeItem = NSMenuItem(title: "Tap-to-Toggle Mode (tap = one keypress)", action: #selector(toggleTapMode), keyEquivalent: "")
+    private let inUseItem = NSMenuItem(title: "Only When This Mac Is In Use", action: #selector(toggleInUse), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -344,6 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(triggerRoot)
 
         menu.addItem(tapModeItem)
+        menu.addItem(inUseItem)
         menu.addItem(loginItem)
         let releaseItem = NSMenuItem(title: "Release Trigger Key", action: #selector(forceRelease), keyEquivalent: "")
         menu.addItem(releaseItem)
@@ -352,7 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(helpItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem, tapModeItem] { item.target = self }
+        for item in [bluetoothItem, accessibilityItem, loginItem, releaseItem, tapModeItem, inUseItem] { item.target = self }
         statusItem.menu = menu
 
         scanner.onStatus = { [weak self] s in
@@ -429,6 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         accessibilityItem.title = "Accessibility: \(axOK ? "✓" : "✗ — click to fix")"
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         tapModeItem.state = scanner.tapMode ? .on : .off
+        inUseItem.state = scanner.onlyWhenInUse ? .on : .off
         if let sub = menu.item(withTitle: "Trigger Key")?.submenu {
             let current = currentTrigger.title
             for item in sub.items {
@@ -487,6 +541,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scanner.forceRelease()
         UserDefaults.standard.set(new, forKey: "tapToggle")
         print("Tap-to-Toggle mode \(new ? "ON" : "OFF")")
+    }
+
+    @objc private func toggleInUse() {
+        let new = !scanner.onlyWhenInUse
+        UserDefaults.standard.set(new, forKey: "onlyWhenInUse")
+        print("Only-when-in-use \(new ? "ON" : "OFF")")
     }
 
     @objc private func toggleLogin() {
